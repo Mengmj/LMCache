@@ -5,6 +5,9 @@
 import argparse
 import json
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import (
@@ -200,6 +203,68 @@ class TestARCConfiguration:
 
 
 class TestARCMPListeners:
+    @pytest.mark.parametrize("reservations", [1, 2])
+    def test_l1_cold_admission_does_not_promote_new_key(
+        self, reservations: int
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        frequent, cold = _key(1), _key(2)
+        listener.on_l1_keys_reserved_write([frequent])
+        listener.on_l1_keys_write_finished([frequent])
+        listener.on_l1_keys_accessed([frequent])
+        for _ in range(reservations):
+            listener.on_l1_keys_reserved_write([cold])
+        listener.on_l1_keys_write_finished([cold])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [cold]
+
+    def test_l1_deleted_reservation_does_not_promote_later_cold_write(self) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        frequent, cold = _key(1), _key(2)
+        listener.on_l1_keys_reserved_write([frequent])
+        listener.on_l1_keys_write_finished([frequent])
+        listener.on_l1_keys_accessed([frequent])
+        listener.on_l1_keys_reserved_write([cold])
+        assert policy.get_eviction_actions(0.5)[0].keys == [cold]
+        listener.on_l1_keys_deleted_by_manager([cold])
+        listener.on_l1_keys_reserved_write([cold])
+        listener.on_l1_keys_deleted_by_manager([cold])
+        listener.on_l1_keys_reserved_write([cold])
+        listener.on_l1_keys_write_finished([cold])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [cold]
+
+    @pytest.mark.parametrize("was_frequent", [False, True], ids=["b1", "b2"])
+    @pytest.mark.parametrize("reservations", [1, 2])
+    def test_l1_ghost_readmission_protects_reused_key(
+        self, was_frequent: bool, reservations: int
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        listener = L1EvictionPolicy(policy)
+        reused, other, cold = _key(1), _key(2), _key(3)
+        for key in [reused, other]:
+            listener.on_l1_keys_reserved_write([key])
+            listener.on_l1_keys_write_finished([key])
+        if was_frequent:
+            listener.on_l1_keys_accessed([reused])
+
+        action = policy.get_eviction_actions(
+            0.5, key_eligible_filter=lambda key: key == reused
+        )[0]
+        assert action.keys == [reused]
+        listener.on_l1_keys_deleted_by_manager(action.keys)
+
+        for _ in range(reservations):
+            listener.on_l1_keys_reserved_write([reused])
+        listener.on_l1_keys_write_finished([reused])
+        listener.on_l1_keys_deleted_by_manager([other])
+        listener.on_l1_keys_reserved_write([cold])
+        listener.on_l1_keys_write_finished([cold])
+
+        assert policy.get_eviction_actions(0.5)[0].keys == [cold]
+
     def test_l1_listener_drives_arc_lifecycle(self) -> None:
         policy = ARCEvictionPolicy()
         listener = L1EvictionPolicy(policy)

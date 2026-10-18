@@ -121,10 +121,11 @@ class ARCEvictionPolicy(EvictionPolicy):
     def on_keys_reserved(self, keys: list[ObjectKey]) -> None:
         """Track reserved keys without treating admission as an access.
 
-        Reservations are placed in ``T1`` immediately so abandoned writes
-        remain eligible for eviction. A later admission notification for the
-        same key leaves it in ``T1``; explicit touches still promote it to
-        ``T2``.
+        Cold reservations enter ``T1``; ghost hits apply history feedback and
+        enter ``T2``, matching direct admission. Tracking starts immediately
+        so abandoned writes remain eligible for eviction. Repeated reservations
+        and the later admission notification preserve this classification;
+        explicit touches still promote recent keys to ``T2``.
 
         Args:
             keys: Keys reserved for creation.
@@ -134,7 +135,10 @@ class ARCEvictionPolicy(EvictionPolicy):
         with self._lock:
             for key in reversed(keys):
                 self._pending_evictions.discard(key)
+                if key in self._pending_admissions:
+                    continue
                 self._pending_admissions.add(key)
+                ghost_hit = key in self._b1 or key in self._b2
                 if key in self._b1:
                     self._target_t1_size = min(
                         self._capacity,
@@ -148,7 +152,10 @@ class ARCEvictionPolicy(EvictionPolicy):
                         - self._adaptation_delta(self._b2, self._b1),
                     )
                 self._remove_key(key)
-                self._t1[key] = None
+                if ghost_hit:
+                    self._t2[key] = None
+                else:
+                    self._t1[key] = None
 
                 self._capacity = max(self._capacity, self._resident_size())
                 self._trim_ghost_lists()
